@@ -11,12 +11,14 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, System
 from fastapi.middleware.cors import CORSMiddleware
 import psycopg
 from langchain_postgres import PostgresChatMessageHistory
-from langchain.tools import tool
+
+from tool_registry import ToolRegistry, ensure_tools_table
+# from tools_code import CODE_TOOLS  <-- We are now using DB-based tools for mocks!
 
 # Load environment variables
 load_dotenv()
 
-# --- 0. DATABASE SETUP (handled by langchain-postgres) ---
+# --- 0. DATABASE SETUP ---
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/langchain-manual")
 TABLE_NAME = "chat_history"
@@ -31,6 +33,9 @@ SYSTEM_PROMPT = (
 # Create the chat_history table automatically on startup
 PostgresChatMessageHistory.create_tables(psycopg.connect(DB_URL), TABLE_NAME)
 print("[OK] Database connected & chat_history table ready!")
+
+# Create the tools config table
+ensure_tools_table(DB_URL)
 
 
 def to_uuid(session_id: str) -> str:
@@ -52,34 +57,18 @@ def get_session_history(session_id: str) -> PostgresChatMessageHistory:
     )
 
 
-# --- 1. TOOLS DEFINITION ---
+# --- 1. TOOL REGISTRY (Hybrid: Code + DB) ---
 
-@tool
-def get_weather(city: str) -> str:
-    """Get current weather for a specific city. Input should be a city name."""
-    weather_data = {
-        "mumbai": "32°C, Sunny",
-        "bangalore": "24°C, Pleasant",
-        "delhi": "38°C, Hot",
-        "new york": "15°C, Rainy"
-    }
-    return weather_data.get(city.lower(), f"Weather data for {city} is currently unavailable.")
+registry = ToolRegistry()
 
-@tool
-def get_balance(user_id: str) -> str:
-    """Fetch the account balance for a user. Input should be a numeric user ID (e.g., '123')."""
-    balances = {
-        "123": "₹10,500.25",
-        "456": "₹2,000.00",
-        "789": "₹50,000.00"
-    }
-    return balances.get(user_id, "User ID not found in system.")
+# Register code-based tools (Only for TRULY complex logic from now on)
+# registry.register_many(CODE_TOOLS)
 
-# Define the list of tools
-tools = [get_weather, get_balance]
+# Load DB-configured tools (lightweight API wrappers)
+registry.load_from_db(DB_URL)
 
 # Map names to tools for the agent loop
-available_tools = {t.name: t for t in tools}
+available_tools = registry.available_tools
 
 # --- 2. AGENT LOGIC ---
 
@@ -88,7 +77,7 @@ llm = ChatOpenAI(
     openai_api_key=os.getenv("GEMINI_API_KEY"),
     base_url=os.getenv("GEMINI_BASE_URL"),
     temperature=0
-).bind_tools(tools)
+).bind_tools(registry.get_all_tools())
 
 async def run_agent_loop(messages: List[BaseMessage]):
     current_messages = list(messages)
@@ -188,6 +177,85 @@ async def get_history(session_id: str):
         return {"history": ui_messages}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# --- 4. TOOL ADMIN ENDPOINTS ---
+
+class ToolCreateRequest(BaseModel):
+    name: str
+    description: str
+    endpoint_url: Optional[str] = None
+    method: str = "GET"
+    headers: dict = {}
+    mock_data: dict = {}
+
+@app.get("/tools")
+async def list_tools():
+    """List all registered tools (code-based + DB-configured)."""
+    return {"tools": registry.list_tools_info()}
+
+@app.post("/tools")
+async def create_tool(req: ToolCreateRequest):
+    print(f"[DEBUG] Creating tool: {req.name}")
+    print(f"[DEBUG] Mock Data received: {req.mock_data}")
+    try:
+        with psycopg.connect(DB_URL) as conn:
+            conn.execute(
+                "INSERT INTO tools (name, description, endpoint_url, method, headers, mock_data) "
+                "VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb)",
+                (req.name, req.description, req.endpoint_url, req.method, json.dumps(req.headers), json.dumps(req.mock_data))
+            )
+            conn.commit()
+
+        # Reload DB tools and rebind LLM
+        _reload_tools()
+        return {"status": "created", "name": req.name}
+
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail=f"Tool '{req.name}' already exists.")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/tools/{tool_name}")
+async def delete_tool(tool_name: str):
+    """Remove a DB-configured tool (code-based tools cannot be removed)."""
+    with psycopg.connect(DB_URL) as conn:
+        result = conn.execute(
+            "DELETE FROM tools WHERE name = %s", (tool_name,)
+        )
+        conn.commit()
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail=f"DB tool '{tool_name}' not found.")
+
+    _reload_tools()
+    return {"status": "deleted", "name": tool_name}
+
+@app.post("/tools/reload")
+async def reload_tools():
+    """Reload DB tools and rebind the LLM."""
+    _reload_tools()
+    return {"status": "reloaded", "tools": registry.list_tools_info()}
+
+
+def _reload_tools():
+    """Internal: reload DB tools, refresh available_tools dict, rebind LLM."""
+    global available_tools, llm
+
+    registry.load_from_db(DB_URL)
+    available_tools = registry.available_tools
+
+    llm = ChatOpenAI(
+        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        openai_api_key=os.getenv("GEMINI_API_KEY"),
+        base_url=os.getenv("GEMINI_BASE_URL"),
+        temperature=0
+    ).bind_tools(registry.get_all_tools())
+
+    print(f"[OK] Tools reloaded. Active: {list(available_tools.keys())}")
+
+
+# --- 5. MOCK DATA (Removed as requested) ---
+
 
 if __name__ == "__main__":
     import uvicorn
