@@ -141,6 +141,8 @@ async def chat_endpoint(request: ChatRequest):
     try:
         # 1. Get history manager for this session
         history = get_session_history(request.session_id)
+        print(history,"new")
+        print(history.messages,"*******************")
 
         # 2. If new session, add system message
         if len(history.messages) == 0:
@@ -161,10 +163,16 @@ async def chat_endpoint(request: ChatRequest):
         return {"response": final_content}
     
     except Exception as e:
-        print(f"Error: {e}")
+        error_msg = str(e)
+        print(f"Error: {error_msg}")
+        if "leaked" in error_msg.lower():
+            error_msg = "Critical Error: The Gemini API Key has been leaked and revoked. Please update your .env file with a fresh key."
+        elif "quota" in error_msg.lower() or "429" in error_msg:
+            error_msg = "Quota Exceeded: Your Gemini API free tier limit has been reached. Please try again later or upgrade your plan."
+        
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=error_msg)
 
 @app.get("/history/{session_id}")
 async def get_history(session_id: str):

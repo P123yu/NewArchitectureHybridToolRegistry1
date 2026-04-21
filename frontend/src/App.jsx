@@ -62,9 +62,12 @@ function App() {
       setMessages(prev => [...prev, assistantMessage]);
     } catch (error) {
       console.error("Error sending message:", error);
+      const backendError = error.response?.data?.detail;
+      const errorText = backendError || "Sorry, I'm having trouble connecting to the brain. Is the backend running? 🧠";
+      
       setMessages(prev => [...prev, { 
         role: "assistant", 
-        content: "Sorry, I'm having trouble connecting to the brain. Is the backend running? 🧠" 
+        content: errorText 
       }]);
     } finally {
       setLoading(false);
